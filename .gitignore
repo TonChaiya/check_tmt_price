@@ -1,1 +1,12 @@
-/storage/uploads/
+/vendor/
+/config/config.json
+/storage/
+*.log
+*.bak
+*.sql
+/.env*
+/excel/*.xls
+/excel/*.xlsx
+/docs/design/visual-review/
+/docs/design/final-polish/
+/docs/design/compact-table/

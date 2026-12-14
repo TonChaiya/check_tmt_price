@@ -1,0 +1,9 @@
+{
+    "host": "localhost",
+    "port": 3333,
+    "database": "jhcisdb",
+    "username": "",
+    "password": "",
+    "charset": "utf8",
+    "expected_pcucode": ""
+}

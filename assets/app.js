@@ -8,9 +8,12 @@ const filterEmptyRow = document.querySelector('.filter-empty-row');
 const visibleCount = document.querySelector('#visibleCount');
 const clearFiltersButton = document.querySelector('#clearFilters');
 const clearColumnFiltersButton = document.querySelector('#clearColumnFilters');
-const compareChecks = [...document.querySelectorAll('input[name="checks[]"]')];
 const viewChecks = [...document.querySelectorAll('.view-check')];
 const checkColumns = [...document.querySelectorAll('[data-check-column]')];
+const noDisplayChecks = document.querySelector('#noDisplayChecks');
+const resultEmptyRow = document.querySelector('#resultTable .empty-row:not([hidden])');
+const resultEmptyCells = document.querySelectorAll('#resultTable .empty-row td');
+const rowCheckStatuses = new Map(rows.map((row) => [row, JSON.parse(row.dataset.checkStatuses)]));
 const settingsModal = document.querySelector('#settingsModal');
 const openSettingsButton = document.querySelector('[data-open-settings]');
 const closeSettingsButtons = [...document.querySelectorAll('[data-close-settings]')];
@@ -33,24 +36,14 @@ if (fileInput && fileName) {
     });
 }
 
-compareChecks.forEach((checkbox) => {
-    checkbox.addEventListener('change', () => {
-        if (compareChecks.some((item) => item.checked)) return;
-        const tmtCheck = compareChecks.find((item) => item.value === 'tmt');
-        if (tmtCheck) tmtCheck.checked = true;
-    });
-});
+function selectedDisplayChecks() {
+    return viewChecks.filter((checkbox) => checkbox.checked).map((checkbox) => checkbox.value);
+}
 
 function applyVisibleChecks() {
     if (viewChecks.length === 0) return;
 
-    if (!viewChecks.some((checkbox) => checkbox.checked)) {
-        viewChecks[0].checked = true;
-    }
-
-    const visibleChecks = viewChecks
-        .filter((checkbox) => checkbox.checked)
-        .map((checkbox) => checkbox.value);
+    const visibleChecks = selectedDisplayChecks();
 
     viewChecks.forEach((checkbox) => {
         const toggle = checkbox.closest('.view-toggle');
@@ -64,6 +57,8 @@ function applyVisibleChecks() {
         element.hidden = !visible;
         element.style.display = visible ? '' : 'none';
     });
+    resultEmptyCells.forEach((cell) => { cell.colSpan = 6 + visibleChecks.length * 2; });
+    applyFilters();
 }
 
 function selectedValues(filterName) {
@@ -77,6 +72,8 @@ function normalizeValue(value) {
 }
 
 function applyFilters() {
+    const visibleChecks = selectedDisplayChecks();
+    const hasChecks = visibleChecks.length > 0;
     const query = (searchInput?.value || '').trim().toLocaleLowerCase('th-TH');
     const statuses = selectedValues('status');
     const flags = selectedValues('flag');
@@ -85,33 +82,40 @@ function applyFilters() {
 
     rows.forEach((row) => {
         const matchesSearch = query === '' || row.dataset.search.includes(query);
-        const matchesStatus = statuses.length === 0 || statuses.includes(normalizeValue(row.dataset.status));
+        const status = displayedStatus(rowCheckStatuses.get(row), visibleChecks);
+        const matchesStatus = statuses.length === 0 || statuses.includes(status);
         const matchesFlag = flags.length === 0 || flags.includes(normalizeValue(row.dataset.flag));
         const matchesType = types.length === 0 || types.includes(normalizeValue(row.dataset.type));
-        const matchesColumnFilters = columnFilters.every((filter) => matchesColumnFilter(row, filter));
-        const visible = matchesSearch && matchesStatus && matchesFlag && matchesType && matchesColumnFilters;
+        const matchesColumnFilters = columnFilters.every((filter) =>
+            matchesColumnFilter(row, filter, status, visibleChecks)
+        );
+        const visible = hasChecks && matchesSearch && matchesStatus && matchesFlag && matchesType && matchesColumnFilters;
 
         row.hidden = !visible;
         row.style.display = visible ? '' : 'none';
         if (visible) shown += 1;
     });
 
-    if (filterEmptyRow) {
-        filterEmptyRow.hidden = rows.length === 0 || shown > 0;
-        filterEmptyRow.style.display = rows.length > 0 && shown === 0 ? '' : 'none';
-    }
+    if (noDisplayChecks) noDisplayChecks.hidden = hasChecks;
+    if (resultEmptyRow) resultEmptyRow.hidden = !hasChecks;
+    if (filterEmptyRow) filterEmptyRow.hidden = !hasChecks || rows.length === 0 || shown > 0;
 
     if (visibleCount) {
         visibleCount.textContent = shown.toLocaleString('th-TH');
     }
 }
 
-function matchesColumnFilter(row, filter) {
+function displayedStatus(statuses, checks) {
+    const selected = checks.map((check) => statuses[check]);
+    return ['different', 'missing_db', 'missing_excel', 'same'].find((status) => selected.includes(status));
+}
+
+function matchesColumnFilter(row, filter, status, visibleChecks) {
     const value = normalizeText(filter.value);
     if (value === '') return true;
 
     const filterType = filter.dataset.columnFilter;
-    if (filterType === 'status') return normalizeValue(row.dataset.status) === normalizeValue(value);
+    if (filterType === 'status') return status === value;
     if (filterType === 'flag') return normalizeValue(row.dataset.flag) === normalizeValue(value);
     if (filterType === 'type') return normalizeValue(row.dataset.type) === normalizeValue(value);
     if (filterType === 'code') return normalizeText(row.dataset.code).includes(value);
@@ -119,6 +123,7 @@ function matchesColumnFilter(row, filter) {
     if (filterType === 'db-name') return normalizeText(row.dataset.dbName).includes(value);
 
     if (filterType === 'check') {
+        if (!visibleChecks.includes(filter.dataset.checkKey)) return true;
         const cell = row.querySelector(
             `[data-check-key="${cssEscape(filter.dataset.checkKey)}"][data-check-side="${cssEscape(filter.dataset.checkSide)}"]`
         );
@@ -159,14 +164,14 @@ function clearColumnFiltersOnly() {
 function openSettings() {
     if (!settingsModal) return;
     settingsModal.hidden = false;
-    document.body.style.overflow = 'hidden';
+    document.body.classList.add('settings-open');
     settingsModal.querySelector('input')?.focus();
 }
 
 function closeSettings() {
     if (!settingsModal) return;
     settingsModal.hidden = true;
-    document.body.style.overflow = '';
+    document.body.classList.remove('settings-open');
     openSettingsButton?.focus();
 }
 
@@ -327,9 +332,6 @@ clearColumnFiltersButton?.addEventListener('click', () => {
 });
 viewChecks.forEach((checkbox) => {
     checkbox.addEventListener('change', applyVisibleChecks);
-    checkbox.closest('.view-toggle')?.addEventListener('click', () => {
-        window.setTimeout(applyVisibleChecks, 0);
-    });
 });
 clearFiltersButton?.addEventListener('click', clearFilters);
 coverageFilters.forEach((filter) => filter.addEventListener('input', applyCoverageFilters));
@@ -357,9 +359,170 @@ document.addEventListener('keydown', (event) => {
     if (event.key === 'Escape' && settingsModal && !settingsModal.hidden) {
         closeSettings();
     }
+    if (event.key === 'Tab' && settingsModal && !settingsModal.hidden) {
+        const controls = [...settingsModal.querySelectorAll('input:not([type="hidden"]), button')];
+        const first = controls[0];
+        const last = controls.at(-1);
+        if (event.shiftKey && document.activeElement === first) {
+            event.preventDefault();
+            last?.focus();
+        } else if (!event.shiftKey && document.activeElement === last) {
+            event.preventDefault();
+            first?.focus();
+        }
+    }
 });
 
-applyFilters();
+document.querySelector('#importForm')?.addEventListener('submit', (event) => {
+    if (!event.submitter) return;
+    event.submitter.disabled = true;
+    event.submitter.textContent = 'กำลังตรวจสอบ…';
+});
+document.querySelector('#updateForm')?.addEventListener('submit', (event) => {
+    if (!event.submitter?.classList.contains('danger-button')) return;
+    event.submitter.disabled = true;
+    event.submitter.textContent = 'กำลังอัปเดต…';
+});
+
 applyVisibleChecks();
 applyCoverageFilters();
 applyUpdateFilters();
+
+function setupCellDetails() {
+    const popup = document.querySelector('#cellDetailPopup');
+    if (!popup) return;
+
+    const value = document.querySelector('#cellDetailValue');
+    const copy = document.querySelector('#cellDetailCopy');
+    const close = document.querySelector('#cellDetailClose');
+    const status = document.querySelector('#cellDetailStatus');
+    let active = null;
+    let hoverTimer;
+    let closeTimer;
+    let pinned = false;
+    let restoring = false;
+
+    const trigger = (target) => target instanceof Element ? target.closest('.cell-detail') : null;
+    const fullText = (button) => button.dataset.cellDetail ?? [...button.children]
+        .map((child) => child.textContent).filter(Boolean).join('\n');
+    const position = () => {
+        if (!active) return;
+        const anchor = active.getBoundingClientRect();
+        let bounds = { top: 0, left: 0, right: innerWidth, bottom: innerHeight };
+        const viewport = active.closest('.table-wrap,.coverage-table-wrap');
+        if (viewport) {
+            const clip = viewport.getBoundingClientRect();
+            bounds = { top: Math.max(0, clip.top), left: Math.max(0, clip.left),
+                right: Math.min(innerWidth, clip.right), bottom: Math.min(innerHeight, clip.bottom) };
+        }
+        if (!active.isConnected || !anchor.width || !anchor.height || anchor.bottom <= bounds.top
+            || anchor.top >= bounds.bottom || anchor.right <= bounds.left || anchor.left >= bounds.right) {
+            hide();
+            return;
+        }
+        const gap = 8;
+        const below = anchor.bottom + gap;
+        const top = below + popup.offsetHeight <= innerHeight - gap ? below : anchor.top - gap - popup.offsetHeight;
+        popup.style.left = Math.max(gap, Math.min(anchor.left, innerWidth - popup.offsetWidth - gap)) + 'px';
+        popup.style.top = Math.max(gap, Math.min(top, innerHeight - popup.offsetHeight - gap)) + 'px';
+    };
+
+    function hide(restore = false) {
+        clearTimeout(hoverTimer);
+        clearTimeout(closeTimer);
+        if (!active) return;
+        const previous = active;
+        active = null;
+        pinned = false;
+        previous.removeAttribute('aria-expanded');
+        previous.removeAttribute('aria-controls');
+        if (typeof popup.hidePopover === 'function') popup.hidePopover();
+        popup.hidden = true;
+        if (restore && previous.isConnected) {
+            restoring = true;
+            previous.focus({ preventScroll: true });
+            restoring = false;
+        }
+    }
+
+    function show(button, lock = false) {
+        clearTimeout(hoverTimer);
+        clearTimeout(closeTimer);
+        if (button !== active) {
+            hide();
+            active = button;
+            value.textContent = fullText(button);
+            status.textContent = '';
+            button.setAttribute('aria-expanded', 'true');
+            button.setAttribute('aria-controls', popup.id);
+            popup.hidden = false;
+            if (typeof popup.showPopover === 'function') popup.showPopover();
+        }
+        pinned = pinned || lock;
+        position();
+    }
+
+    function scheduleClose() {
+        clearTimeout(closeTimer);
+        if (!pinned) closeTimer = setTimeout(() => {
+            if (!popup.matches(':hover') && !popup.contains(document.activeElement)
+                && document.activeElement !== active) hide();
+        }, 240);
+    }
+
+    document.addEventListener('pointerover', (event) => {
+        if (event.pointerType === 'touch') return;
+        const button = trigger(event.target);
+        if (!button || button.contains(event.relatedTarget)) return;
+        clearTimeout(closeTimer);
+        if (button === active || pinned) return;
+        clearTimeout(hoverTimer);
+        hoverTimer = setTimeout(() => show(button), 175);
+    });
+    document.addEventListener('pointerout', (event) => {
+        const button = trigger(event.target);
+        if (!button || button.contains(event.relatedTarget)) return;
+        clearTimeout(hoverTimer);
+        if (button === active) scheduleClose();
+    });
+    popup.addEventListener('pointerenter', () => clearTimeout(closeTimer));
+    popup.addEventListener('pointerleave', scheduleClose);
+    document.addEventListener('focusin', (event) => {
+        if (restoring || popup.contains(event.target)) return;
+        const button = trigger(event.target);
+        if (button && button.matches(':focus-visible')) show(button);
+        else if (active && button !== active) hide();
+    });
+    document.addEventListener('click', (event) => {
+        if (popup.contains(event.target)) return;
+        const button = trigger(event.target);
+        if (!button || (active === button && pinned)) hide();
+        else {
+            show(button, true);
+            if (event.detail === 0 && active) copy.focus({ preventScroll: true });
+        }
+    });
+    document.addEventListener('keydown', (event) => {
+        if (event.key === 'Escape' && active) {
+            event.preventDefault();
+            hide(popup.contains(document.activeElement));
+        }
+    });
+    window.addEventListener('scroll', position, { capture: true, passive: true });
+    window.addEventListener('resize', position, { passive: true });
+    copy.addEventListener('click', async () => {
+        try {
+            await navigator.clipboard.writeText(value.textContent);
+            status.textContent = 'คัดลอกแล้ว';
+        } catch {
+            const selection = window.getSelection();
+            const range = document.createRange();
+            range.selectNodeContents(value);
+            selection.removeAllRanges();
+            selection.addRange(range);
+            status.textContent = 'เลือกข้อความแล้ว กด Ctrl+C หรือใช้เมนูคัดลอก';
+        }
+    });
+    close.addEventListener('click', () => hide(true));
+}
+setupCellDetails();

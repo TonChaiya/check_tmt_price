@@ -13,11 +13,11 @@ final class DrugMatcher
             'db_label' => 'tmtcode ใน cdrug',
         ],
         'ndc24' => [
-            'label' => 'รหัสยา 24 หลัก',
+            'label' => 'DC24',
             'excel_header' => 'NDC24',
             'db_column' => 'drugcode24',
-            'excel_label' => 'NDC24 จากไฟล์',
-            'db_label' => 'drugcode24 ใน cdrug',
+            'excel_label' => 'DC24 จากไฟล์',
+            'db_label' => 'DC24 ใน cdrug',
         ],
         'price' => [
             'label' => 'ราคายา',
@@ -62,7 +62,7 @@ final class DrugMatcher
         return $code . ' = ' . self::DRUG_TYPES[$normalized];
     }
 
-    public static function compare(PDO $pdo, string $excelFile, array $checks = ['tmt']): array
+    public static function compare(PDO $pdo, string $excelFile, array $checks = ['tmt'], ?array $scope = null): array
     {
         $checks = self::normalizeChecks($checks);
         $requiredHeaders = ['HOSPDRUGCODE'];
@@ -82,7 +82,7 @@ final class DrugMatcher
             }
 
             $catalogRows[] = [
-                'excel_row' => $rowNumber + 2,
+                'excel_row' => $rowNumber,
                 'hospdrugcode' => $drugCode,
                 'values' => self::excelValues($row, $columns, $checks),
                 'generic_name' => $row['E'] ?? '',
@@ -104,6 +104,7 @@ final class DrugMatcher
         }
         $excelMissingJHCIS = [];
         $jhcisMissingExcel = [];
+        $excludedExcel = [];
 
         $results = [];
         $summary = [
@@ -117,6 +118,11 @@ final class DrugMatcher
         ];
         foreach ($checks as $check) {
             $summary['checks'][$check] = self::emptyCheckSummary();
+        }
+        if ($scope !== null) {
+            $summary['db_total'] = count($allDatabaseRows);
+            $summary['db_scoped'] = count(array_filter($allDatabaseRows, static fn (array $row): bool => DataScope::includes($scope, $row)));
+            $summary['db_excluded'] = $summary['db_total'] - $summary['db_scoped'];
         }
 
         foreach ($catalogRows as $item) {
@@ -134,6 +140,10 @@ final class DrugMatcher
                 continue;
             }
 
+            if ($scope !== null && !DataScope::includes($scope, $dbRow)) {
+                $excludedExcel[] = ['drugcode' => $drugCode, 'drugname' => $dbRow['drugname'], 'drugtype' => $dbRow['drugtype'], 'excel_row' => $item['excel_row']];
+                continue;
+            }
             $summary['matched_code_count']++;
             $comparisons = [];
             $overallKey = 'same';
@@ -181,7 +191,7 @@ final class DrugMatcher
 
         foreach ($allDatabaseRows as $dbRow) {
             $drugCode = self::cleanCode((string) $dbRow['drugcode']);
-            if ($drugCode === '' || isset($drugCodes[$drugCode])) {
+            if ($drugCode === '' || isset($drugCodes[$drugCode]) || ($scope !== null && !DataScope::includes($scope, $dbRow))) {
                 continue;
             }
 
@@ -209,10 +219,28 @@ final class DrugMatcher
             'results' => $results,
             'excel_missing_jhcis' => $excelMissingJHCIS,
             'jhcis_missing_excel' => $jhcisMissingExcel,
-        ];
+        ] + ($scope === null ? [] : [
+            'excluded_excel' => $excludedExcel,
+            'database_snapshot' => self::snapshot($allDatabaseRows),
+        ]);
     }
 
-    public static function updateSelected(PDO $pdo, array $comparison, array $drugCodes, array $fields): array
+    public static function assertCurrent(PDO $pdo, array $comparison): array
+    {
+        $rows = self::fetchAllCdrugRows($pdo);
+        if (($comparison['database_snapshot'] ?? '') !== self::snapshot($rows)) {
+            throw new RuntimeException('ข้อมูล cdrug เปลี่ยน กรุณานำเข้าไฟล์และตรวจสอบใหม่');
+        }
+        return $rows;
+    }
+
+    private static function snapshot(array $rows): string
+    {
+        usort($rows, static fn (array $a, array $b): int => strcmp((string) $a['drugcode'], (string) $b['drugcode']));
+        return hash('sha256', serialize($rows));
+    }
+
+    public static function updateSelected(PDO $pdo, array $comparison, array $drugCodes, array $fields, ?array $scope = null, string $engine = 'InnoDB'): array
     {
         $fields = array_values(array_unique(array_filter(
             array_map('strval', $fields),
@@ -252,15 +280,47 @@ final class DrugMatcher
             'skipped_stale' => 0,
             'invalid_rows' => 0,
             'details' => [],
+            'skipped_rows' => 0,
+            'failed_rows' => 0,
+            'unprocessed_rows' => 0,
+            'uncertain_rows' => 0,
+            'rolled_back_rows' => 0,
+            'error' => false,
         ];
 
-        $select = $pdo->prepare('SELECT drugcode, tmtcode, drugcode24, sell FROM cdrug WHERE drugcode = ?');
-        $pdo->beginTransaction();
+        $select = $pdo->prepare('SELECT drugcode, drugtype, drugflag, tmtcode, drugcode24, sell FROM cdrug WHERE drugcode = ?');
+        $isMysql = $pdo->getAttribute(PDO::ATTR_DRIVER_NAME) === 'mysql';
+        $transactional = $engine !== 'MyISAM';
+        if ($transactional) {
+            if ($isMysql && $scope !== null) {
+                // A zero-row conditional update must be checked against current committed data.
+                $pdo->exec('SET TRANSACTION ISOLATION LEVEL READ COMMITTED');
+            }
+            $pdo->beginTransaction();
+        }
+        $started = 0;
+        $failedCode = null;
+        $executing = false;
 
         try {
+            $verifiedRows = [];
+            if ($scope !== null) {
+                $currentRows = array_column(self::assertCurrent($pdo, $comparison), null, 'drugcode');
+                foreach ($drugCodes as $drugCode) {
+                    $currentRow = $currentRows[$drugCode] ?? null;
+                    if (!isset($resultMap[$drugCode]) || !$currentRow || (string) $currentRow['drugcode'] !== $drugCode
+                        || !DataScope::includes($scope, $currentRow)) {
+                        throw new RuntimeException('พบรายการที่ไม่อยู่ในผลตรวจหรือไม่อยู่ในขอบเขตอัปเดต');
+                    }
+                    $verifiedRows[$drugCode] = $currentRow;
+                }
+            }
             foreach ($drugCodes as $drugCode) {
+                $started++;
+                $failedCode = $drugCode;
                 if (($resultCodeCounts[$drugCode] ?? 0) > 1) {
                     $report['invalid_rows']++;
+                    $report['skipped_rows']++;
                     $report['details'][] = "{$drugCode}: HOSPDRUGCODE ซ้ำในไฟล์ Excel ข้ามการอัปเดตเพื่อป้องกันการเลือกข้อมูลผิดแถว";
                     continue;
                 }
@@ -268,14 +328,22 @@ final class DrugMatcher
                 $sourceRow = $resultMap[$drugCode] ?? null;
                 if ($sourceRow === null) {
                     $report['invalid_rows']++;
+                    $report['skipped_rows']++;
                     $report['details'][] = "{$drugCode}: ไม่พบข้อมูล match ใน session";
                     continue;
                 }
 
-                $select->execute([$drugCode]);
-                $currentRow = $select->fetch();
+                if ($scope === null) {
+                    $select->execute([$drugCode]);
+                    $currentRow = $select->fetch();
+                    $select->closeCursor();
+                } else {
+                    $currentRow = array_intersect_key($verifiedRows[$drugCode],
+                        array_flip(['drugcode', 'drugtype', 'drugflag', 'tmtcode', 'drugcode24', 'sell']));
+                }
                 if (!$currentRow) {
                     $report['invalid_rows']++;
+                    $report['skipped_rows']++;
                     $report['details'][] = "{$drugCode}: ไม่พบ drugcode ใน cdrug ขณะอัปเดต";
                     continue;
                 }
@@ -314,25 +382,77 @@ final class DrugMatcher
                 }
 
                 if ($sets === []) {
+                    $report['skipped_rows']++;
                     continue;
                 }
 
                 $params[] = $drugCode;
                 $sql = 'UPDATE cdrug SET ' . implode(', ', $sets) . ' WHERE drugcode = ?';
+                if ($scope !== null) {
+                    // MyISAM ignores transaction rollback. Guard the exact row in the write itself.
+                    foreach (['drugcode', 'drugtype', 'drugflag', 'tmtcode', 'drugcode24', 'sell'] as $column) {
+                        $sql .= $isMysql ? " AND CAST({$column} AS BINARY) <=> CAST(? AS BINARY)" : " AND {$column} IS ?";
+                        $params[] = $currentRow[$column];
+                    }
+                }
                 $statement = $pdo->prepare($sql);
+                $executing = true;
                 $statement->execute($params);
+                $executing = false;
+                if ($scope !== null && $statement->rowCount() === 0) {
+                    // A price can round to the stored value under the existing DB precision.
+                    $select->execute([$drugCode]);
+                    $after = $select->fetch(PDO::FETCH_ASSOC);
+                    $select->closeCursor();
+                    if (!$after || array_replace($currentRow, $after) !== $currentRow) {
+                        throw new RuntimeException('ข้อมูลเปลี่ยนระหว่างอัปเดต กรุณาตรวจสอบใหม่ รายการก่อนหน้าอาจบันทึกแล้ว');
+                    }
+                }
 
                 if ($statement->rowCount() > 0) {
                     $report['updated_rows']++;
                     $report['updated_fields'] += count($rowUpdatedFields);
                     $report['details'][] = "{$drugCode}: อัปเดต " . implode(', ', $rowUpdatedFields);
+                } else {
+                    $report['skipped_rows']++;
                 }
             }
 
-            $pdo->commit();
+            $failedCode = null;
+            if ($transactional) {
+                $pdo->commit();
+            }
         } catch (Throwable $exception) {
-            $pdo->rollBack();
-            throw $exception;
+            if ($started === 0) {
+                if ($pdo->inTransaction()) {
+                    $pdo->rollBack();
+                }
+                throw $exception;
+            }
+            $report['error'] = true;
+            $report['unprocessed_rows'] = count($drugCodes) - $started;
+            $commitUncertain = $transactional && $failedCode === null;
+            $connectionLost = $exception instanceof PDOException
+                && (in_array((int) ($exception->errorInfo[1] ?? 0), [2006, 2013, 2055], true)
+                    || str_starts_with((string) $exception->getCode(), '08'));
+            if ($failedCode !== null) {
+                $report['failed_rows'] = $executing && $connectionLost ? 0 : 1;
+                $report['uncertain_rows'] = $executing && $connectionLost ? 1 : 0;
+                $report['details'][] = "{$failedCode}: หยุดการอัปเดต กรุณาตรวจค่าปัจจุบัน";
+            }
+            if ($transactional) {
+                try {
+                    $rolledBack = $pdo->inTransaction() && $pdo->rollBack();
+                } catch (Throwable $rollbackError) {
+                    $rolledBack = false;
+                }
+                if ($rolledBack && !$commitUncertain) {
+                    $report['rolled_back_rows'] = $report['updated_rows'];
+                } else {
+                    $report['uncertain_rows'] += $report['updated_rows'];
+                }
+                $report['updated_rows'] = $report['updated_fields'] = 0;
+            }
         }
 
         return $report;

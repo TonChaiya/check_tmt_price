@@ -2,54 +2,81 @@
 
 declare(strict_types=1);
 
+use PhpOffice\PhpSpreadsheet\Cell\Cell;
+use PhpOffice\PhpSpreadsheet\Cell\DataType;
+use PhpOffice\PhpSpreadsheet\RichText\RichText;
+use PhpOffice\PhpSpreadsheet\Reader\Xls;
+use PhpOffice\PhpSpreadsheet\Reader\Xlsx;
+
 final class ExcelReader
 {
-    private const XML_NS = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main';
+    private const CODE_HEADERS = ['HOSPDRUGCODE', 'TMTID', 'NDC24'];
 
     public static function readFirstSheet(string $file): array
     {
-        if (!is_file($file)) {
-            throw new RuntimeException('ไม่พบไฟล์ Excel');
+        return array_values(self::readRows($file));
+    }
+
+    private static function readRows(string $file): array
+    {
+        $autoload = __DIR__ . '/../vendor/autoload.php';
+        if (!is_file($autoload)) {
+            throw new RuntimeException('กรุณาติดตั้งตัวอ่าน Excel ด้วย composer install');
         }
+        require_once $autoload;
 
-        $zip = new ZipArchive();
-        if ($zip->open($file) !== true) {
-            throw new RuntimeException('ไม่สามารถเปิดไฟล์ Excel ได้');
-        }
+        $reader = match (strtolower(pathinfo($file, PATHINFO_EXTENSION))) {
+            'xls' => new Xls(),
+            'xlsx' => new Xlsx(),
+            default => throw new RuntimeException('รองรับเฉพาะไฟล์ .xls และ .xlsx'),
+        };
 
-        $sharedStrings = self::readSharedStrings($zip);
-        $sheetPath = self::firstSheetPath($zip);
-        $sheetXml = $zip->getFromName($sheetPath);
-        $zip->close();
-
-        if ($sheetXml === false) {
-            throw new RuntimeException('ไม่พบข้อมูล sheet ในไฟล์ Excel');
-        }
-
-        $reader = new XMLReader();
-        $reader->XML($sheetXml, null, LIBXML_NONET | LIBXML_COMPACT);
-
-        $rows = [];
-        while ($reader->read()) {
-            if ($reader->nodeType === XMLReader::ELEMENT && $reader->localName === 'row') {
-                $rows[] = self::readRow($reader, $sharedStrings);
+        try {
+            if (!$reader->canRead($file)) {
+                throw new RuntimeException('รูปแบบไฟล์ไม่ตรงกับนามสกุล');
             }
+            $names = $reader->listWorksheetNames($file);
+            $reader->setLoadSheetsOnly($names[0] ?? throw new RuntimeException('ไม่พบแผ่นงาน'));
+            $reader->setReadEmptyCells(false);
+            $workbook = $reader->load($file);
+        } catch (Throwable $exception) {
+            throw new RuntimeException('อ่านไฟล์ Excel ไม่ได้ กรุณาตรวจสอบว่าไฟล์ไม่เสียหายและตรงกับนามสกุล', 0, $exception);
         }
-        $reader->close();
 
-        return $rows;
+        try {
+            $rows = [];
+            $codeColumns = [];
+            foreach ($workbook->getSheet(0)->getRowIterator() as $row) {
+                $values = [];
+                foreach ($row->getCellIterator(iterateOnlyExistingCells: true) as $cell) {
+                    $column = $cell->getColumn();
+                    $values[$column] = self::cellValue($cell, isset($codeColumns[$column]));
+                }
+                if ($values === []) {
+                    continue;
+                }
+                if ($rows === []) {
+                    $codeColumns = array_filter($values, static fn (string $value): bool =>
+                        in_array(self::normalizeHeader($value), self::CODE_HEADERS, true)
+                    );
+                }
+                $rows[$row->getRowIndex()] = $values;
+            }
+            return $rows;
+        } finally {
+            $workbook->disconnectWorksheets();
+        }
     }
 
     public static function rowsByHeaders(string $file, array $requiredHeaders): array
     {
-        $rows = self::readFirstSheet($file);
+        $rows = self::readRows($file);
         if ($rows === []) {
             throw new RuntimeException('ไฟล์ Excel ไม่มีข้อมูล');
         }
 
-        $headerRow = $rows[0];
         $headerMap = [];
-        foreach ($headerRow as $column => $label) {
+        foreach (reset($rows) as $column => $label) {
             $headerMap[self::normalizeHeader($label)] = $column;
         }
 
@@ -62,117 +89,29 @@ final class ExcelReader
             $columns[$header] = $headerMap[$key];
         }
 
-        return [
-            'columns' => $columns,
-            'rows' => array_slice($rows, 1),
-        ];
+        return ['columns' => $columns, 'rows' => array_slice($rows, 1, null, true)];
     }
 
-    private static function readSharedStrings(ZipArchive $zip): array
+    private static function cellValue(Cell $cell, bool $isCode): string
     {
-        $xml = $zip->getFromName('xl/sharedStrings.xml');
-        if ($xml === false) {
-            return [];
+        $type = $cell->getDataType();
+        $value = $type === DataType::TYPE_FORMULA ? $cell->getOldCalculatedValue() : $cell->getValue();
+        if ($type === DataType::TYPE_ERROR
+            || ($type === DataType::TYPE_FORMULA && ($value === null || (is_string($value) && isset(DataType::getErrorCodes()[$value]))))
+        ) {
+            throw new RuntimeException('อ่านค่า Excel ไม่ได้ที่เซลล์ ' . $cell->getCoordinate());
         }
-
-        $document = simplexml_load_string($xml);
-        if ($document === false) {
-            return [];
+        if ($isCode && (is_int($value) || is_float($value))) {
+            if (!is_finite((float) $value) || $value < 0 || $value >= 1e15 || floor((float) $value) !== (float) $value) {
+                throw new RuntimeException('รหัสที่เซลล์ ' . $cell->getCoordinate() . ' อาจสูญเสียความแม่นยำ กรุณาใช้รหัสต้นฉบับที่เก็บเป็นข้อความ');
+            }
+            $format = $cell->getStyle()->getNumberFormat()->getFormatCode();
+            return sprintf('%0' . (preg_match('/^0+$/D', $format ?? '') ? strlen($format) : 1) . '.0f', $value);
         }
-
-        $strings = [];
-        foreach ($document->si as $si) {
-            $parts = [];
-            if (isset($si->t)) {
-                $parts[] = (string) $si->t;
-            }
-            foreach ($si->r ?? [] as $run) {
-                $parts[] = (string) $run->t;
-            }
-            $strings[] = implode('', $parts);
+        if ($isCode && is_bool($value)) {
+            throw new RuntimeException('รูปแบบรหัสไม่ถูกต้องที่เซลล์ ' . $cell->getCoordinate());
         }
-
-        return $strings;
-    }
-
-    private static function firstSheetPath(ZipArchive $zip): string
-    {
-        $workbook = simplexml_load_string((string) $zip->getFromName('xl/workbook.xml'));
-        $relations = simplexml_load_string((string) $zip->getFromName('xl/_rels/workbook.xml.rels'));
-
-        if ($workbook === false || $relations === false) {
-            return 'xl/worksheets/sheet1.xml';
-        }
-
-        $workbook->registerXPathNamespace('m', self::XML_NS);
-        $workbook->registerXPathNamespace('r', 'http://schemas.openxmlformats.org/officeDocument/2006/relationships');
-        $sheets = $workbook->xpath('//m:sheet');
-        $firstSheet = $sheets[0] ?? null;
-        $relationId = $firstSheet ? (string) $firstSheet->attributes('r', true)['id'] : '';
-
-        foreach ($relations->Relationship as $relationship) {
-            if ((string) $relationship['Id'] === $relationId) {
-                $target = ltrim((string) $relationship['Target'], '/');
-                return str_starts_with($target, 'xl/') ? $target : 'xl/' . $target;
-            }
-        }
-
-        return 'xl/worksheets/sheet1.xml';
-    }
-
-    private static function readRow(XMLReader $reader, array $sharedStrings): array
-    {
-        $row = [];
-        $rowDepth = $reader->depth;
-
-        while ($reader->read()) {
-            if ($reader->nodeType === XMLReader::END_ELEMENT && $reader->localName === 'row' && $reader->depth === $rowDepth) {
-                break;
-            }
-
-            if ($reader->nodeType === XMLReader::ELEMENT && $reader->localName === 'c') {
-                $reference = (string) $reader->getAttribute('r');
-                preg_match('/^[A-Z]+/', $reference, $matches);
-                $column = $matches[0] ?? '';
-                if ($column !== '') {
-                    $row[$column] = self::readCell($reader, $sharedStrings);
-                }
-            }
-        }
-
-        return $row;
-    }
-
-    private static function readCell(XMLReader $reader, array $sharedStrings): string
-    {
-        $type = (string) $reader->getAttribute('t');
-        $value = '';
-        $cellDepth = $reader->depth;
-
-        if ($reader->isEmptyElement) {
-            return '';
-        }
-
-        while ($reader->read()) {
-            if ($reader->nodeType === XMLReader::END_ELEMENT && $reader->localName === 'c' && $reader->depth === $cellDepth) {
-                break;
-            }
-
-            if ($reader->nodeType !== XMLReader::ELEMENT) {
-                continue;
-            }
-
-            if ($reader->localName === 'v') {
-                $raw = $reader->readString();
-                $value = $type === 's' ? ($sharedStrings[(int) $raw] ?? '') : $raw;
-            }
-
-            if ($reader->localName === 't') {
-                $value .= $reader->readString();
-            }
-        }
-
-        return trim($value);
+        return trim($value instanceof RichText ? $value->getPlainText() : (string) $value);
     }
 
     private static function normalizeHeader(string $value): string

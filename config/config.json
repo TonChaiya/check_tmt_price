@@ -1,8 +1,0 @@
-{
-    "host": "192.168.1.199",
-    "database": "jhcisdb",
-    "username": "root",
-    "password": "123456",
-    "port": 3333,
-    "charset": "utf8"
-}

@@ -2,7 +2,22 @@
 
 declare(strict_types=1);
 
-session_start();
+$allowedClients = array_merge(['127.0.0.1', '::1'], array_map('trim', explode(',', getenv('TMT_TRUSTED_IPS') ?: '')));
+if (!in_array($_SERVER['REMOTE_ADDR'] ?? '', array_filter($allowedClients), true)) {
+    http_response_code(403);
+    exit('Access denied');
+}
+header('X-Content-Type-Options: nosniff');
+header('X-Frame-Options: DENY');
+header('Referrer-Policy: no-referrer');
+header("Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
+
+session_start([
+    'use_strict_mode' => 1,
+    'cookie_httponly' => 1,
+    'cookie_samesite' => 'Lax',
+    'cookie_secure' => !empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off',
+]);
 
 header('Cache-Control: no-store, no-cache, must-revalidate, max-age=0');
 header('Pragma: no-cache');
@@ -11,6 +26,8 @@ require_once __DIR__ . '/src/Config.php';
 require_once __DIR__ . '/src/Database.php';
 require_once __DIR__ . '/src/ExcelReader.php';
 require_once __DIR__ . '/src/DrugMatcher.php';
+require_once __DIR__ . '/src/DataScope.php';
+require_once __DIR__ . '/src/Compatibility.php';
 
 if (empty($_SESSION['csrf_token'])) {
     $_SESSION['csrf_token'] = bin2hex(random_bytes(16));
@@ -19,6 +36,26 @@ if (empty($_SESSION['csrf_token'])) {
 function h(string $value): string
 {
     return htmlspecialchars($value, ENT_QUOTES, 'UTF-8');
+}
+
+function tableCode(string $value, bool $compact = false): string
+{
+    if (!$compact || mb_strlen($value, 'UTF-8') <= 5) {
+        return '<code>' . h($value) . '</code>';
+    }
+    return '<button type="button" class="cell-detail dc24-detail" data-cell-detail="' . h($value)
+        . '" aria-haspopup="dialog" aria-label="' . h('DC24 ' . $value) . '"><code>'
+        . h(mb_substr($value, 0, 5, 'UTF-8')) . '...</code></button>';
+}
+
+function tableDrugText(string $value, string $secondary = '', bool $muted = false): string
+{
+    if ($value === '' && $secondary === '') {
+        return '';
+    }
+    return '<button type="button" class="cell-detail drug-detail' . ($muted ? ' drug-detail-muted' : '')
+        . '" aria-haspopup="dialog"><span>' . h($value) . '</span>'
+        . ($secondary !== '' ? '<span>' . h($secondary) . '</span>' : '') . '</button>';
 }
 
 function normalizeFilterValue(string $value): string
@@ -39,7 +76,7 @@ function notice(string $type, string $message): void
 
 function updateRowToken(string $drugCode): string
 {
-    return hash_hmac('sha256', $drugCode, (string) $_SESSION['csrf_token']);
+    return hash_hmac('sha256', ($_SESSION['comparison_id'] ?? '') . ':' . $drugCode, (string) $_SESSION['csrf_token']);
 }
 
 function updatePriceComparisonKey(array $row): string
@@ -60,7 +97,7 @@ function updatePriceComparisonKey(array $row): string
     return $diff > 0 ? 'excel_greater' : 'jhcis_greater';
 }
 
-function selectedUpdateCodesFromPost(): array
+function selectedUpdateCodesFromPost(bool $strict = false): array
 {
     $updateCodes = $_POST['update_codes'] ?? [];
     $updateTokens = $_POST['update_tokens'] ?? [];
@@ -71,10 +108,18 @@ function selectedUpdateCodesFromPost(): array
     }
 
     foreach ($updateCodes as $code) {
+        if (!is_string($code)) {
+            if ($strict) {
+                throw new RuntimeException('รหัสรายการที่เลือกไม่ถูกต้อง');
+            }
+            continue;
+        }
         $code = (string) $code;
-        $token = (string) ($updateTokens[$code] ?? '');
-        if (hash_equals(updateRowToken($code), $token)) {
+        $token = $updateTokens[$code] ?? '';
+        if (is_string($token) && hash_equals(updateRowToken($code), $token)) {
             $safeUpdateCodes[] = $code;
+        } elseif ($strict) {
+            throw new RuntimeException('รายการที่เลือกหมดอายุหรือไม่ถูกต้อง กรุณาตรวจสอบใหม่');
         }
     }
 
@@ -162,20 +207,20 @@ function exportUpdateRowsExcel(array $comparison, array $drugCodes): void
     exit;
 }
 
-function refreshComparisonFromUploadedFile(PDO $pdo): bool
+function refreshComparisonFromUploadedFile(PDO $pdo, array $scope): bool
 {
     $path = (string) ($_SESSION['uploaded_path'] ?? '');
     if ($path === '' || !is_file($path)) {
         return false;
     }
 
-    $currentComparison = $_SESSION['comparison'] ?? [];
-    $selectedChecks = $currentComparison['summary']['selected_checks'] ?? ['tmt'];
     $_SESSION['comparison'] = DrugMatcher::compare(
         $pdo,
         $path,
-        is_array($selectedChecks) ? $selectedChecks : ['tmt']
+        array_keys(DrugMatcher::CHECKS),
+        $scope
     );
+    $_SESSION['comparison_id'] = bin2hex(random_bytes(16));
 
     return true;
 }
@@ -193,18 +238,22 @@ function uploadedExcelPath(array $file): string
     if (($file['error'] ?? UPLOAD_ERR_NO_FILE) !== UPLOAD_ERR_OK) {
         throw new RuntimeException('อัปโหลดไฟล์ไม่สำเร็จ กรุณาตรวจสอบขนาดไฟล์และลองใหม่');
     }
-
-    $extension = strtolower(pathinfo((string) $file['name'], PATHINFO_EXTENSION));
-    if ($extension !== 'xlsx') {
-        throw new RuntimeException('รองรับเฉพาะไฟล์ .xlsx เท่านั้น');
+    if ((int) ($file['size'] ?? 0) < 1 || (int) $file['size'] > 10 * 1024 * 1024) {
+        throw new RuntimeException('ไฟล์ Excel ต้องมีขนาดไม่เกิน 10 MB และมีข้อมูล');
     }
 
-    $uploadDir = __DIR__ . '/storage/uploads';
+    $extension = strtolower(pathinfo((string) $file['name'], PATHINFO_EXTENSION));
+    if (!in_array($extension, ['xls', 'xlsx'], true)) {
+        throw new RuntimeException('รองรับเฉพาะไฟล์ .xls และ .xlsx');
+    }
+
+    $uploadDir = getenv('TMT_UPLOAD_DIR') ?: dirname(rtrim(($_SERVER['DOCUMENT_ROOT'] ?? '') ?: __DIR__, '/\\'))
+        . '/.tmt-uploads-' . substr(hash('sha256', __DIR__), 0, 12);
     if (!is_dir($uploadDir)) {
         mkdir($uploadDir, 0775, true);
     }
 
-    $target = $uploadDir . '/' . date('Ymd_His') . '_' . bin2hex(random_bytes(4)) . '.xlsx';
+    $target = $uploadDir . '/' . date('Ymd_His') . '_' . bin2hex(random_bytes(4)) . '.' . $extension;
     if (!move_uploaded_file((string) $file['tmp_name'], $target)) {
         throw new RuntimeException('ไม่สามารถบันทึกไฟล์อัปโหลดได้');
     }
@@ -212,32 +261,102 @@ function uploadedExcelPath(array $file): string
     return $target;
 }
 
+function clearComparison(): void
+{
+    unset($_SESSION['comparison'], $_SESSION['comparison_target'], $_SESSION['comparison_id'],
+        $_SESSION['uploaded_file'], $_SESSION['uploaded_path'], $_SESSION['update_report'],
+        $_SESSION['scope_identity'], $_SESSION['scope_hash']);
+}
+
+function scopeHash(array $scope): string
+{
+    return hash('sha256', serialize($scope));
+}
+
+function verifiedScope(PDO $pdo, array $config): array
+{
+    $identity = DataScope::requireFacility(DataScope::facility($pdo, $config));
+    $scope = DataScope::load($identity);
+    if (($_SESSION['scope_identity'] ?? '') !== $identity || ($_SESSION['scope_hash'] ?? '') !== scopeHash($scope)) {
+        clearComparison();
+        throw new RuntimeException('หน่วยบริการหรือขอบเขตเปลี่ยน กรุณานำเข้าไฟล์และตรวจสอบใหม่');
+    }
+    return $scope;
+}
+
 $config = Config::load();
+$comparisonTarget = hash('sha256', serialize($config));
+if (isset($_SESSION['comparison']) && ($_SESSION['comparison_target'] ?? '') !== $comparisonTarget) {
+    clearComparison();
+    notice('error', 'การตั้งค่าฐานข้อมูลเปลี่ยน กรุณานำเข้าไฟล์และตรวจสอบใหม่');
+}
 
 try {
+    if (isset($_SESSION['comparison']) && (!isset($_SESSION['scope_identity'])
+        || ($_SESSION['scope_hash'] ?? '') !== scopeHash(DataScope::load($_SESSION['scope_identity'])))) {
+        clearComparison();
+        notice('error', 'ขอบเขตเปลี่ยน กรุณานำเข้าไฟล์และตรวจสอบใหม่');
+    }
     if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         ensureCsrf();
         $action = (string) ($_POST['action'] ?? '');
 
         if ($action === 'save_config') {
             Config::save($_POST);
+            if (hash('sha256', serialize(Config::load())) !== $comparisonTarget) {
+                clearComparison();
+            }
             notice('success', 'บันทึกการตั้งค่าฐานข้อมูลแล้ว');
             header('Location: ./');
             exit;
         }
 
         if ($action === 'test_connection') {
-            Database::connect(Config::load());
-            notice('success', 'เชื่อมต่อฐานข้อมูลสำเร็จ');
+            $pdo = Database::connect($config);
+            $tested = DataScope::facility($pdo, $config);
+            $compat = Compatibility::inspect($pdo);
+            notice($tested['matches'] && !$compat['issues'] ? 'success' : 'error', $tested['matches']
+                ? ($compat['issues'] ? 'เชื่อมต่อสำเร็จ · อ่านอย่างเดียว: ' . implode(' · ', $compat['issues'])
+                    : 'เชื่อมต่อฐานข้อมูลและยืนยันหน่วยบริการสำเร็จ')
+                : 'เชื่อมต่อฐานข้อมูลสำเร็จ แต่ PCUCODE ไม่ตรงหรือยังไม่ได้ตั้งค่า');
             header('Location: ./');
             exit;
         }
 
+        if ($action === 'save_scope') {
+            $pdo = Database::connect($config);
+            $identity = DataScope::requireFacility(DataScope::facility($pdo, $config));
+            $previous = DataScope::load($identity);
+            if (!hash_equals($identity, (string) ($_POST['scope_identity'] ?? ''))
+                || !hash_equals(scopeHash($previous), (string) ($_POST['scope_revision'] ?? ''))) {
+                throw new RuntimeException('หน่วยบริการหรือการตั้งค่าเปลี่ยน กรุณาเปิดหน้าตั้งค่าใหม่');
+            }
+            $input = json_decode((string) ($_POST['scope_json'] ?? ''), true, 512, JSON_THROW_ON_ERROR);
+            if (!is_array($input)) {
+                throw new RuntimeException('ขอบเขตที่ส่งมาไม่ถูกต้อง');
+            }
+            $scope = DataScope::fromInput($input, DataScope::catalog($pdo), $previous);
+            DataScope::save($identity, $scope);
+            if ($scope !== $previous) {
+                clearComparison();
+            }
+            notice('success', 'บันทึกขอบเขต JHCIS แล้ว');
+            header('Location: ?page=settings');
+            exit;
+        }
+
         if ($action === 'upload') {
+            clearComparison();
+            $pdo = Database::connect($config);
+            $identity = DataScope::requireFacility(DataScope::facility($pdo, $config));
+            $scope = DataScope::load($identity);
             $path = uploadedExcelPath($_FILES['drug_catalog'] ?? []);
-            $selectedChecks = $_POST['checks'] ?? ['tmt'];
-            $comparison = DrugMatcher::compare(Database::connect($config), $path, is_array($selectedChecks) ? $selectedChecks : ['tmt']);
+            $comparison = DrugMatcher::compare($pdo, $path, array_keys(DrugMatcher::CHECKS), $scope);
             $_SESSION['comparison'] = $comparison;
+            $_SESSION['scope_identity'] = $identity;
+            $_SESSION['scope_hash'] = scopeHash($scope);
+            $_SESSION['comparison_target'] = $comparisonTarget;
+            $_SESSION['comparison_id'] = bin2hex(random_bytes(16));
             $_SESSION['uploaded_file'] = (string) ($_FILES['drug_catalog']['name'] ?? basename($path));
             $_SESSION['uploaded_path'] = $path;
             unset($_SESSION['update_report']);
@@ -256,21 +375,43 @@ try {
             }
 
             $updateFields = $_POST['update_fields'] ?? [];
-            $safeUpdateCodes = selectedUpdateCodesFromPost();
+            if (!is_array($updateFields) || $updateFields === [] || array_filter($updateFields,
+                static fn ($field): bool => !is_string($field) || !isset(DrugMatcher::CHECKS[$field]))) {
+                throw new RuntimeException('กรุณาเลือกเฉพาะฟิลด์อัปเดตที่รองรับ');
+            }
+            $safeUpdateCodes = selectedUpdateCodesFromPost(true);
             $pdo = Database::connect($config);
-            $report = DrugMatcher::updateSelected(
-                $pdo,
-                $_SESSION['comparison'],
-                $safeUpdateCodes,
-                is_array($updateFields) ? $updateFields : []
-            );
-            $_SESSION['update_report'] = $report;
             try {
-                $refreshed = refreshComparisonFromUploadedFile($pdo);
+                $compat = Compatibility::inspect($pdo);
+                if ($compat['issues'] !== []) {
+                    throw new RuntimeException('ระงับการอัปเดต: ' . implode(' · ', $compat['issues']));
+                }
+                $scope = verifiedScope($pdo, $config);
+                unset($_SESSION['comparison_id']);
+                $report = DrugMatcher::updateSelected($pdo, $_SESSION['comparison'], $safeUpdateCodes,
+                    is_array($updateFields) ? $updateFields : [], $scope, $compat['engines']['cdrug']);
+            } catch (Throwable $exception) {
+                clearComparison();
+                throw $exception;
+            }
+            $_SESSION['update_report'] = $report;
+            if ($report['error']) {
+                clearComparison();
+                $_SESSION['update_report'] = $report;
+                notice('error', 'หยุดการอัปเดต กรุณานำเข้าไฟล์ใหม่และตรวจค่าปัจจุบันก่อนดำเนินการต่อ');
+                header('Location: ?page=update');
+                exit;
+            }
+            try {
+                $refreshed = refreshComparisonFromUploadedFile($pdo, $scope);
+                if (!$refreshed) {
+                    clearComparison();
+                }
                 $refreshMessage = $refreshed
                     ? ' และรีเฟรชผลตรวจล่าสุดแล้ว'
                     : ' แต่ไม่พบไฟล์ต้นฉบับสำหรับรีเฟรชผลตรวจ กรุณาตรวจสอบไฟล์อีกครั้ง';
             } catch (Throwable $refreshException) {
+                clearComparison();
                 $refreshMessage = ' แต่อ่านผลตรวจล่าสุดไม่สำเร็จ กรุณาตรวจสอบไฟล์อีกครั้ง';
             }
             notice('success', "อัปเดตสำเร็จ {$report['updated_rows']} รายการ / {$report['updated_fields']} ช่องข้อมูล{$refreshMessage}");
@@ -283,24 +424,48 @@ try {
                 throw new RuntimeException('ไม่พบผลตรวจ กรุณาอัปโหลดและตรวจสอบไฟล์ก่อน');
             }
 
+            $pdo = Database::connect($config);
+            try {
+                verifiedScope($pdo, $config);
+                DrugMatcher::assertCurrent($pdo, $_SESSION['comparison']);
+            } catch (Throwable $exception) {
+                clearComparison();
+                throw $exception;
+            }
             exportUpdateRowsExcel($_SESSION['comparison'], selectedUpdateCodesFromPost());
         }
 
         if ($action === 'clear') {
-            unset($_SESSION['comparison'], $_SESSION['uploaded_file'], $_SESSION['uploaded_path'], $_SESSION['update_report']);
+            clearComparison();
             notice('success', 'ล้างผลลัพธ์บนหน้าจอแล้ว');
             header('Location: ./');
             exit;
         }
     }
 } catch (Throwable $exception) {
-    notice('error', $exception->getMessage());
+    notice('error', $exception instanceof PDOException ? 'เกิดข้อผิดพลาดในการติดต่อ JHCIS กรุณาตรวจการเชื่อมต่อ' : $exception->getMessage());
     $failedAction = (string) ($_POST['action'] ?? '');
-    $redirect = in_array($failedAction, ['update_cdrug', 'export_update_excel'], true) ? '?page=update' : './';
+    $redirect = match ($failedAction) {
+        'update_cdrug', 'export_update_excel' => '?page=update',
+        'save_scope' => '?page=settings',
+        default => './',
+    };
     header('Location: ' . $redirect);
     exit;
 }
 
+$facility = null;
+try {
+    $connection = Database::connect($config);
+    $facility = DataScope::facility($connection, $config);
+} catch (Throwable $error) {
+    $connection = null;
+}
+if (isset($_SESSION['comparison']) && (empty($facility['matches'])
+    || $facility['identity'] !== ($_SESSION['scope_identity'] ?? ''))) {
+    clearComparison();
+    notice('error', 'ยืนยันหน่วยบริการไม่ได้หรือหน่วยบริการเปลี่ยน กรุณาตรวจสอบใหม่');
+}
 $notice = $_SESSION['notice'] ?? null;
 unset($_SESSION['notice']);
 
@@ -357,11 +522,7 @@ $excelMissingJHCIS = $comparison['excel_missing_jhcis'] ?? [];
 $jhcisMissingExcel = $comparison['jhcis_missing_excel'] ?? [];
 $updateReport = $_SESSION['update_report'] ?? null;
 $uploadedFile = (string) ($_SESSION['uploaded_file'] ?? '');
-$selectedChecks = $summary['selected_checks'] ?? ['tmt'];
-$selectedChecks = array_values(array_filter($selectedChecks, static fn ($check): bool => isset(DrugMatcher::CHECKS[(string) $check])));
-if ($selectedChecks === []) {
-    $selectedChecks = ['tmt'];
-}
+$selectedChecks = array_keys(DrugMatcher::CHECKS);
 $tableColumnCount = 6 + (count($selectedChecks) * 2);
 $overallSummary = $summary['overall'] ?? ['same' => 0, 'different' => 0, 'missing_excel' => 0, 'missing_db' => 0];
 $checkSummaries = $summary['checks'] ?? [];
@@ -403,7 +564,7 @@ $statusFilters = [
     'missing_db' => ['label' => 'ฐานข้อมูล JHCIS ไม่มีข้อมูล', 'count' => (int) ($overallSummary['missing_db'] ?? 0)],
 ];
 $activePage = (string) ($_GET['page'] ?? 'results');
-$activePage = in_array($activePage, ['coverage', 'update'], true) ? $activePage : 'results';
+$activePage = in_array($activePage, ['coverage', 'update', 'settings'], true) ? $activePage : 'results';
 $assetVersion = (string) max(
     (int) @filemtime(__DIR__ . '/assets/app.css'),
     (int) @filemtime(__DIR__ . '/assets/app.js')
@@ -417,18 +578,37 @@ $assetVersion = (string) max(
     <title>TMT Drug Catalog Checker</title>
     <link rel="stylesheet" href="assets/app.css?v=<?= h($assetVersion) ?>">
 </head>
-<body>
+<body class="page-<?= h($activePage) ?>">
+    <svg class="interface-symbols" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+        <symbol id="icon-home" viewBox="0 0 24 24"><path d="m3 11 9-8 9 8M5 10v10h5v-6h4v6h5V10"/></symbol>
+        <symbol id="icon-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 5 5"/></symbol>
+        <symbol id="icon-layers" viewBox="0 0 24 24"><path d="m12 3 9 5-9 5-9-5 9-5ZM3 12l9 5 9-5M3 16l9 5 9-5"/></symbol>
+        <symbol id="icon-repeat" viewBox="0 0 24 24"><path d="M20 7V3m0 4h-4M4 17v4m0-4h4M20 7A9 9 0 0 0 5 8m-1 9a9 9 0 0 0 15-1"/></symbol>
+        <symbol id="icon-settings" viewBox="0 0 24 24"><path d="m9 3 6 0 1 3 3 1 2 4-2 3v3l-4 3-3-1-3 1-4-3v-3l-2-3 2-4 3-1z"/><circle cx="12" cy="12" r="3"/></symbol>
+        <symbol id="icon-upload" viewBox="0 0 24 24"><path d="M12 16V3m-5 5 5-5 5 5M4 13v6a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-6"/></symbol>
+        <symbol id="icon-file" viewBox="0 0 24 24"><path d="M6 3h8l4 4v14H6zm8 0v5h4M9 12l6 6m0-6-6 6"/></symbol>
+        <symbol id="icon-db" viewBox="0 0 24 24"><ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v14c0 4 16 4 16 0V5M4 12c0 4 16 4 16 0"/></symbol>
+        <symbol id="icon-bars" viewBox="0 0 24 24"><path d="M3 20h18M5 20V12h3v8m3 0V8h3v12m3 0V4h3v16"/></symbol>
+        <symbol id="icon-warn" viewBox="0 0 24 24"><path d="m12 3 10 17H2Zm0 6v5m0 3v.1"/></symbol>
+        <symbol id="icon-check" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="m8 12 3 3 5-6"/></symbol>
+        <symbol id="icon-cross" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="m9 9 6 6m0-6-6 6"/></symbol>
+        <symbol id="icon-filter" viewBox="0 0 24 24"><path d="M3 4h18l-7 8v6l-4 2v-8Z"/></symbol>
+        <symbol id="icon-list" viewBox="0 0 24 24"><path d="M8 6h13M8 12h13M8 18h13M3 6h1m-1 6h1m-1 6h1"/></symbol>
+        <symbol id="icon-link" viewBox="0 0 24 24"><path d="m10 14 4-4M8 15l-2 2a3 3 0 0 1-4-4l5-5a3 3 0 0 1 4 0m2 8a3 3 0 0 0 4 0l5-5a3 3 0 0 0-4-4l-2 2"/></symbol>
+    </svg>
     <div class="app-shell">
         <header class="topbar">
-            <div>
-                <p class="system-name">JHCISDB TMT CHECKER</p>
-                <h1>ตรวจสอบรหัส TMT จาก Drug Catalog ที่ผ่านการตรวจแล้วกับฐานข้อมูล JHCIS</h1>
-            </div>
-            <div class="topbar-actions">
-                <a class="nav-button <?= $activePage === 'results' ? 'is-active' : '' ?>" href="./">ผลตรวจหลัก</a>
-                <a class="nav-button <?= $activePage === 'coverage' ? 'is-active' : '' ?>" href="?page=coverage">ความครอบคลุมรหัสยา</a>
-                <a class="nav-button <?= $activePage === 'update' ? 'is-active' : '' ?>" href="?page=update">อัปเดต JHCIS</a>
-                <button class="nav-button" type="button" data-open-settings>ตั้งค่าฐานข้อมูล</button>
+            <a class="brand" href="./">
+                <span class="brand-mark" aria-hidden="true"></span>
+                <span><span class="system-name">JHCIS · DRUG CATALOG</span>
+                <span class="brand-title">TMT Drug Catalog Checker</span></span>
+            </a>
+            <nav class="topbar-actions" aria-label="เมนูหลัก">
+                <?php foreach (['home' => ['./', 'หน้าหลัก', 'home'], 'results' => ['./', 'ผลตรวจ', 'search'],
+                    'coverage' => ['?page=coverage', 'ความครอบคลุม', 'layers'], 'update' => ['?page=update', 'อัปเดต JHCIS', 'repeat'],
+                    'settings' => ['?page=settings', 'ตั้งค่า', 'settings']] as $page => [$url, $label, $icon]): ?>
+                    <a class="nav-button <?= $activePage === $page ? 'is-active' : '' ?>" href="<?= h($url) ?>"<?= $activePage === $page ? ' aria-current="page"' : '' ?>><svg class="ui-icon" aria-hidden="true"><use href="#icon-<?= h($icon) ?>"/></svg><?= h($label) ?></a>
+                <?php endforeach; ?>
                 <form method="post">
                     <input type="hidden" name="csrf_token" value="<?= h($_SESSION['csrf_token']) ?>">
                     <input type="hidden" name="action" value="clear">
@@ -436,82 +616,109 @@ $assetVersion = (string) max(
                         <span aria-hidden="true">↻</span>
                     </button>
                 </form>
-            </div>
+            </nav>
         </header>
+        <p class="scope-summary connection-status">
+            <?php if ($facility): ?>
+                <b>JHCIS <?= h($facility['code']) ?></b><strong><?= h($facility['name']) ?></strong>
+                <span class="<?= $facility['matches'] ? 'verified-status' : 'unverified-status' ?>"><svg class="ui-icon" aria-hidden="true"><use href="#icon-<?= $facility['matches'] ? 'check' : 'warn' ?>"/></svg><?= $facility['matches'] ? 'PCUCODE ตรงกัน' : 'PCUCODE ไม่ตรงหรือยังไม่ได้ตั้งค่า' ?></span>
+            <?php else: ?>
+                ยืนยันหน่วยบริการ JHCIS ไม่ได้
+            <?php endif; ?>
+            <span><svg class="ui-icon" aria-hidden="true"><use href="#icon-db"/></svg><?= h($config['host']) ?>:<?= (int) $config['port'] ?> · <?= h($config['database']) ?></span>
+            <button class="ghost-button small-button" type="button" data-open-settings><svg class="ui-icon" aria-hidden="true"><use href="#icon-link"/></svg>ตั้งค่าการเชื่อมต่อ</button>
+        </p>
 
         <?php if ($notice): ?>
-            <div class="notice notice-<?= h((string) $notice['type']) ?>"><?= h((string) $notice['message']) ?></div>
+            <div class="notice notice-<?= h((string) $notice['type']) ?>" role="<?= $notice['type'] === 'error' ? 'alert' : 'status' ?>"><?= h((string) $notice['message']) ?></div>
         <?php endif; ?>
 
         <main class="layout">
+            <?php if ($activePage === 'settings'): ?>
+                <?php require __DIR__ . '/src/scope-settings.php'; ?>
+            <?php else: ?>
             <section class="control-panel" aria-label="นำเข้าไฟล์">
                 <div class="panel-block">
-                    <div class="section-heading">
-                        <h2>นำเข้าไฟล์</h2>
-                        <p>เลือกไฟล์ APPROVED_05957 หรือ drug catalog ที่ผ่านการตรวจแล้ว</p>
-                    </div>
-                    <form class="upload-box" method="post" enctype="multipart/form-data">
+                    <form class="upload-box" id="importForm" method="post" enctype="multipart/form-data">
                         <input type="hidden" name="csrf_token" value="<?= h($_SESSION['csrf_token']) ?>">
                         <input type="hidden" name="action" value="upload">
-                        <label class="file-drop">
-                            <span class="file-icon" aria-hidden="true">⇧</span>
-                            <span>
-                                <strong>เลือกไฟล์ .xlsx</strong>
-                                <small id="fileName"><?= $uploadedFile !== '' ? h($uploadedFile) : 'ยังไม่ได้เลือกไฟล์' ?></small>
-                            </span>
-                            <input id="drugCatalog" name="drug_catalog" type="file" accept=".xlsx" required>
-                        </label>
-                        <div class="compare-options" aria-label="เลือกรายการตรวจสอบ">
-                            <strong>เลือกข้อมูลที่ต้องการตรวจ</strong>
-                            <?php foreach (DrugMatcher::CHECKS as $checkKey => $check): ?>
-                                <label class="check-chip">
-                                    <input type="checkbox" name="checks[]" value="<?= h((string) $checkKey) ?>" <?= in_array($checkKey, $selectedChecks, true) ? 'checked' : '' ?>>
-                                    <span><?= h((string) $check['label']) ?></span>
-                                </label>
-                            <?php endforeach; ?>
+                        <div class="import-file">
+                        <div class="section-heading">
+                            <svg class="ui-icon" aria-hidden="true"><use href="#icon-upload"/></svg>
+                            <div><h1>นำเข้าไฟล์ Drug Catalog</h1>
+                            <p>เลือกไฟล์ Drug Catalog ที่ผ่านการตรวจแล้ว</p></div>
                         </div>
-                        <button class="primary-button" type="submit">ตรวจสอบข้อมูล</button>
+                        <label class="file-drop">
+                            <span class="file-icon" aria-hidden="true"><svg class="ui-icon"><use href="#icon-file"/></svg></span>
+                            <span>
+                                <strong>คลิกเพื่อเลือกไฟล์ Drug Catalog</strong>
+                                <small>รองรับ .xls และ .xlsx · <span id="fileName"><?= $uploadedFile !== '' ? h($uploadedFile) : 'ยังไม่ได้เลือกไฟล์' ?></span></small>
+                            </span>
+                            <input id="drugCatalog" name="drug_catalog" type="file" accept=".xls,.xlsx" required>
+                        </label>
+                        </div>
+                        <div class="compare-options">
+                            <strong><svg class="ui-icon" aria-hidden="true"><use href="#icon-db"/></svg>ตรวจ TMT, DC24 และราคายาพร้อมกัน</strong>
+                            <button class="primary-button" type="submit"><svg class="ui-icon" aria-hidden="true"><use href="#icon-search"/></svg>ตรวจสอบข้อมูล <span aria-hidden="true">→</span></button>
+                        </div>
                     </form>
                 </div>
             </section>
 
             <section class="workspace" aria-label="ผลการตรวจสอบ">
+                <div class="summary-card">
+                <div class="summary-heading"><h2><svg class="ui-icon" aria-hidden="true"><use href="#icon-bars"/></svg>สรุปข้อมูลไฟล์นำเข้า</h2>
+                <?php if (isset($summary['db_total'])): ?>
+                    <p class="scope-summary">JHCIS ทั้งหมด <?= number_format($summary['db_total']) ?> · ในขอบเขต <?= number_format($summary['db_scoped']) ?> · นอกขอบเขต <?= number_format($summary['db_excluded']) ?> · แถว Excel ที่พบใน JHCIS แต่นอกขอบเขต <?= number_format(count($comparison['excluded_excel'])) ?></p>
+                <?php else: ?>
+                    <p class="scope-summary">ขอบเขตเริ่มต้น 01, 04, 05, 06, 10 เฉพาะรายการมีใช้ · <a href="?page=settings">ดูการตั้งค่าของหน่วยบริการ</a></p>
+                <?php endif; ?>
+                </div>
                 <div class="summary-grid">
                     <article class="metric">
+                        <svg class="ui-icon" aria-hidden="true"><use href="#icon-file"/></svg>
                         <span>รายการในไฟล์</span>
                         <strong><?= number_format((int) $summary['excel_count']) ?></strong>
                     </article>
                     <article class="metric">
+                        <svg class="ui-icon" aria-hidden="true"><use href="#icon-db"/></svg>
                         <span>พบใน cdrug</span>
                         <strong><?= number_format((int) $summary['matched_code_count']) ?></strong>
                     </article>
                     <article class="metric metric-warn">
+                        <svg class="ui-icon" aria-hidden="true"><use href="#icon-warn"/></svg>
                         <span>Excel มี แต่ JHCIS ไม่มี</span>
                         <strong><?= number_format((int) $summary['excel_missing_jhcis_count']) ?></strong>
                     </article>
                     <article class="metric metric-muted">
+                        <svg class="ui-icon" aria-hidden="true"><use href="#icon-warn"/></svg>
                         <span>JHCIS มี แต่ Excel ไม่มี</span>
                         <strong><?= number_format((int) $summary['jhcis_missing_excel_count']) ?></strong>
                     </article>
                     <article class="metric metric-good">
+                        <svg class="ui-icon" aria-hidden="true"><use href="#icon-check"/></svg>
                         <span>ตรงกันทั้งหมด</span>
                         <strong><?= number_format((int) ($overallSummary['same'] ?? 0)) ?></strong>
                     </article>
                     <article class="metric metric-warn">
+                        <svg class="ui-icon" aria-hidden="true"><use href="#icon-repeat"/></svg>
                         <span>มีรายการไม่ตรง</span>
                         <strong><?= number_format((int) ($overallSummary['different'] ?? 0)) ?></strong>
                     </article>
                     <article class="metric metric-muted">
+                        <svg class="ui-icon" aria-hidden="true"><use href="#icon-cross"/></svg>
                         <span>ไม่มีข้อมูลครบ</span>
                         <strong><?= number_format((int) ($overallSummary['missing_excel'] ?? 0) + (int) ($overallSummary['missing_db'] ?? 0)) ?></strong>
                     </article>
                 </div>
+                </div>
 
                 <?php if ($activePage === 'results'): ?>
+                <div class="comparison-middle">
                 <section class="check-summary-panel" aria-label="สรุปตามรายการตรวจ">
                     <div class="summary-panel-header">
-                        <strong>สรุปผลตามรายการตรวจ</strong>
-                        <span>เทียบเฉพาะรายการที่พบรหัสยาใน cdrug</span>
+                        <strong><svg class="ui-icon" aria-hidden="true"><use href="#icon-layers"/></svg>สรุปผลตามรายการตรวจ</strong>
+                        <span>ยอดรวมก่อนกรอง เฉพาะรายการที่พบรหัสยาใน cdrug</span>
                     </div>
                     <div class="summary-matrix-wrap">
                         <table class="summary-matrix">
@@ -547,6 +754,17 @@ $assetVersion = (string) max(
 
                 <?php elseif ($activePage === 'coverage'): ?>
                 <div class="coverage-grid" aria-label="ผลตรวจความครอบคลุมรหัสยา">
+                    <?php if (!empty($comparison['excluded_excel'])): ?>
+                        <details class="coverage-panel">
+                            <summary><strong>พบใน JHCIS แต่นอกขอบเขต</strong><span><?= number_format(count($comparison['excluded_excel'])) ?> แถว</span></summary>
+                            <div class="coverage-table-wrap"><table class="coverage-table">
+                                <thead><tr><th>แถว Excel</th><th>รหัสยา</th><th>ชื่อรายการ</th><th>หมวดหมู่</th></tr></thead>
+                                <tbody><?php foreach ($comparison['excluded_excel'] as $entry): ?>
+                                    <tr><td><?= (int) $entry['excel_row'] ?></td><td><code><?= h($entry['drugcode']) ?></code></td><td><?= tableDrugText((string) $entry['drugname']) ?></td><td><?= h((string) $entry['drugtype']) ?></td></tr>
+                                <?php endforeach; ?></tbody>
+                            </table></div>
+                        </details>
+                    <?php endif; ?>
                     <details class="coverage-panel" <?= $excelMissingJHCIS !== [] ? 'open' : '' ?>>
                         <summary>
                             <strong>Excel มี แต่ JHCIS ไม่มี</strong>
@@ -577,8 +795,8 @@ $assetVersion = (string) max(
                                         <tr class="coverage-row" data-coverage-group="excel-missing" data-coverage-search="<?= h($excelMissingSearch) ?>">
                                             <td data-sort-value="<?= h((string) $row['excel_row']) ?>"><?= h((string) $row['excel_row']) ?></td>
                                             <td data-sort-value="<?= h((string) $row['hospdrugcode']) ?>"><code><?= h((string) $row['hospdrugcode']) ?></code></td>
-                                            <td data-sort-value="<?= h((string) $row['trade_name']) ?>"><?= h((string) $row['trade_name']) ?></td>
-                                            <td data-sort-value="<?= h(trim((string) $row['generic_name'] . ' ' . $row['strength'])) ?>"><?= h(trim((string) $row['generic_name'] . ' ' . $row['strength'])) ?></td>
+                                            <td data-sort-value="<?= h((string) $row['trade_name']) ?>"><?= tableDrugText((string) $row['trade_name']) ?></td>
+                                            <td data-sort-value="<?= h(trim((string) $row['generic_name'] . ' ' . $row['strength'])) ?>"><?= tableDrugText(trim((string) $row['generic_name'] . ' ' . $row['strength']), '', true) ?></td>
                                         </tr>
                                     <?php endforeach; ?>
                                 </tbody>
@@ -628,7 +846,7 @@ $assetVersion = (string) max(
                                         <th><button class="sort-button" type="button">สถานะ</button></th>
                                         <th><button class="sort-button" type="button">ประเภท</button></th>
                                         <th><button class="sort-button" type="button">TMT</button></th>
-                                        <th><button class="sort-button" type="button">รหัสยา 24 หลัก</button></th>
+                                        <th><button class="sort-button" type="button">DC24</button></th>
                                         <th><button class="sort-button" type="button" data-sort-type="number">ราคา</button></th>
                                     </tr>
                                 </thead>
@@ -648,11 +866,11 @@ $assetVersion = (string) max(
                                             data-coverage-flag="<?= h($missingFlag) ?>"
                                             data-coverage-search="<?= h($missingSearch) ?>">
                                             <td data-sort-value="<?= h((string) $row['drugcode']) ?>"><code><?= h((string) $row['drugcode']) ?></code></td>
-                                            <td data-sort-value="<?= h((string) $row['drugname']) ?>"><?= h((string) $row['drugname']) ?></td>
+                                            <td data-sort-value="<?= h((string) $row['drugname']) ?>"><?= tableDrugText((string) $row['drugname']) ?></td>
                                             <td data-sort-value="<?= h((string) $row['drugflag_label']) ?>"><?= h((string) $row['drugflag_label']) ?></td>
                                             <td data-sort-value="<?= h((string) $row['drugtype_label']) ?>"><?= h((string) $row['drugtype_label']) ?></td>
                                             <td data-sort-value="<?= h((string) $row['tmtcode']) ?>"><code><?= h((string) $row['tmtcode']) ?></code></td>
-                                            <td data-sort-value="<?= h((string) $row['drugcode24']) ?>"><code><?= h((string) $row['drugcode24']) ?></code></td>
+                                            <td data-sort-value="<?= h((string) $row['drugcode24']) ?>"><?= tableCode((string) $row['drugcode24'], true) ?></td>
                                             <td data-sort-value="<?= h((string) $row['sell']) ?>"><code><?= h((string) $row['sell']) ?></code></td>
                                         </tr>
                                     <?php endforeach; ?>
@@ -673,6 +891,10 @@ $assetVersion = (string) max(
                         <div class="update-report">
                             <strong>ผลการอัปเดตล่าสุด</strong>
                             <span>อัปเดต <?= number_format((int) $updateReport['updated_rows']) ?> รายการ / <?= number_format((int) $updateReport['updated_fields']) ?> ช่องข้อมูล</span>
+                            <?php if (isset($updateReport['skipped_rows'])): ?>
+                                <span>ข้าม <?= (int) $updateReport['skipped_rows'] ?> แถว · ล้มเหลว <?= (int) $updateReport['failed_rows'] ?> · ยังไม่ประมวลผล <?= (int) $updateReport['unprocessed_rows'] ?> · คืนค่าด้วย transaction <?= (int) $updateReport['rolled_back_rows'] ?> · ยังยืนยันไม่ได้ <?= (int) $updateReport['uncertain_rows'] ?></span>
+                                <?php if ($updateReport['error']): ?><pre><?= h(implode("\n", $updateReport['details'])) ?></pre><?php endif; ?>
+                            <?php endif; ?>
                             <span>ข้ามค่าเดิม <?= number_format((int) $updateReport['skipped_same']) ?>, Excel ว่าง <?= number_format((int) $updateReport['skipped_empty_excel']) ?>, DB เปลี่ยนระหว่างทาง <?= number_format((int) $updateReport['skipped_stale']) ?></span>
                         </div>
                     <?php endif; ?>
@@ -698,9 +920,11 @@ $assetVersion = (string) max(
                                 <?php endforeach; ?>
                             </div>
                             <div class="update-actions">
-                                <input class="update-confirm-input" name="confirm_text" type="text" placeholder="พิมพ์ UPDATE เพื่อยืนยัน">
                                 <button class="secondary-button" type="submit" name="action" value="export_update_excel" formnovalidate>Export Excel</button>
+                                <div class="update-confirm-group">
+                                <input class="update-confirm-input" name="confirm_text" type="text" aria-label="พิมพ์ UPDATE เพื่อยืนยัน" placeholder="พิมพ์ UPDATE เพื่อยืนยัน">
                                 <button class="primary-button danger-button" type="submit">อัปเดต JHCIS</button>
+                                </div>
                             </div>
                         </div>
 
@@ -773,7 +997,7 @@ $assetVersion = (string) max(
                                         <th>สถานะ</th>
                                         <th>ประเภท</th>
                                         <th>TMT Excel / JHCIS</th>
-                                        <th>24 หลัก Excel / JHCIS</th>
+                                        <th>DC24 Excel / JHCIS</th>
                                         <th>ราคา Excel / JHCIS</th>
                                     </tr>
                                 </thead>
@@ -800,8 +1024,10 @@ $assetVersion = (string) max(
                                             </td>
                                             <td><code><?= h((string) $row['drugcode']) ?></code></td>
                                             <td>
-                                                <strong><?= h((string) $row['drugname']) ?></strong>
-                                                <span><?= h((string) $row['trade_name']) ?></span>
+                                                <?= tableDrugText((string) $row['drugname'], implode("\n", array_filter([
+                                                    (string) $row['trade_name'],
+                                                    trim((string) $row['generic_name'] . ' ' . $row['strength']),
+                                                ], static fn (string $text): bool => $text !== ''))) ?>
                                                 <?php if ($isDuplicateCatalogCode): ?>
                                                     <span class="status-pill status-different">Excel ซ้ำ <?= number_format($duplicateCatalogCount) ?> แถว</span>
                                                 <?php endif; ?>
@@ -811,8 +1037,8 @@ $assetVersion = (string) max(
                                             <?php foreach (['tmt', 'ndc24', 'price'] as $fieldKey): ?>
                                                 <?php $comparisonRow = $row['comparisons'][$fieldKey] ?? ['excel' => '', 'database' => '', 'status_key' => 'missing_excel', 'status_label' => 'ไม่ได้ตรวจ']; ?>
                                                 <td>
-                                                    <span>Drug Catalogue: <code><?= h((string) $comparisonRow['excel']) ?></code></span>
-                                                    <span>JHCIS: <code><?= h((string) $comparisonRow['database']) ?></code></span>
+                                                    <span>Drug Catalogue: <?= tableCode((string) $comparisonRow['excel'], $fieldKey === 'ndc24') ?></span>
+                                                    <span>JHCIS: <?= tableCode((string) $comparisonRow['database'], $fieldKey === 'ndc24') ?></span>
                                                     <span class="status-pill status-<?= h((string) $comparisonRow['status_key']) ?>"><?= h((string) $comparisonRow['status_label']) ?></span>
                                                 </td>
                                             <?php endforeach; ?>
@@ -826,6 +1052,11 @@ $assetVersion = (string) max(
                 <?php endif; ?>
 
                 <?php if ($activePage === 'results'): ?>
+                <section class="filters-card" aria-label="ตัวกรองรายการ">
+                <div class="filter-actions">
+                    <h2><svg class="ui-icon" aria-hidden="true"><use href="#icon-filter"/></svg>ตัวกรองรายการ</h2>
+                    <button class="ghost-button small-button" type="button" id="clearFilters">แสดงทั้งหมด</button>
+                </div>
                 <div class="view-options" aria-label="เลือกข้อมูลที่ต้องการดู">
                     <div class="view-options-title">
                         <strong>เลือกข้อมูลที่ต้องการดู</strong>
@@ -845,20 +1076,17 @@ $assetVersion = (string) max(
                 </div>
 
                 <div class="category-strip" aria-label="หมวดหมู่ผลตรวจ">
+                    <span class="filter-title">ผลการตรวจ</span>
                     <?php foreach ($statusFilters as $statusKey => $status): ?>
                         <label class="category-chip category-<?= h($statusKey) ?>">
                             <input class="filter-check" type="checkbox" data-filter="status" value="<?= h($statusKey) ?>">
                             <span><?= h($status['label']) ?></span>
-                            <strong><?= number_format($status['count']) ?></strong>
+                            <strong title="ยอดรวมก่อนกรองทุกฟิลด์"><?= number_format($status['count']) ?></strong>
                         </label>
                     <?php endforeach; ?>
                 </div>
 
                 <div class="table-tools">
-                    <div class="filter-actions">
-                        <strong>ตัวกรองรายการ</strong>
-                        <button class="ghost-button small-button" type="button" id="clearFilters">แสดงทั้งหมด</button>
-                    </div>
                     <div class="filter-group" aria-label="กรองสถานะการใช้งาน">
                         <span class="filter-title">สถานะการใช้</span>
                         <?php foreach ($drugFlagLabels as $flag => $label): ?>
@@ -881,12 +1109,17 @@ $assetVersion = (string) max(
                         <?php endforeach; ?>
                     </div>
                 </div>
+                </section>
+                </div>
 
+                <section class="results-card" aria-labelledby="resultsTitle">
                 <div class="result-meta">
+                    <h2 id="resultsTitle"><svg class="ui-icon" aria-hidden="true"><use href="#icon-list"/></svg>ผลการตรวจรายการ</h2>
                     <div>
                         <span id="visibleCount"><?= number_format(count($results)) ?></span>
                         <span>รายการที่แสดงจากทั้งหมด <?= number_format(count($results)) ?> รายการ</span>
                     </div>
+                    <label class="results-search"><svg class="ui-icon" aria-hidden="true"><use href="#icon-search"/></svg><input type="search" id="searchInput" aria-label="ค้นหารหัสหรือชื่อยา" placeholder="ค้นหารหัสยา ชื่อยา…"></label>
                     <button class="ghost-button small-button" id="clearColumnFilters" type="button">ล้างตัวกรองในตาราง</button>
                 </div>
 
@@ -960,8 +1193,8 @@ $assetVersion = (string) max(
                             <?php if ($results === []): ?>
                                 <tr class="empty-row">
                                     <td colspan="<?= h((string) $tableColumnCount) ?>">
-                                        <strong>ยังไม่มีผลลัพธ์</strong>
-                                        <span>อัปโหลดไฟล์ drug catalog เพื่อเริ่มเทียบกับตาราง cdrug</span>
+                                        <strong><?= $comparison ? 'ไม่พบรหัสยาที่ตรงกัน' : 'ยังไม่มีผลลัพธ์' ?></strong>
+                                        <?php if (!$comparison): ?><span>อัปโหลดไฟล์ drug catalog เพื่อเริ่มเทียบกับตาราง cdrug</span><?php endif; ?>
                                     </td>
                                 </tr>
                             <?php endif; ?>
@@ -982,7 +1215,7 @@ $assetVersion = (string) max(
                                 ?>
                                 <tr data-flag="<?= h(normalizeFilterValue((string) $row['drugflag'])) ?>"
                                     data-type="<?= h($rowType) ?>"
-                                    data-status="<?= h((string) $row['match_key']) ?>"
+                                    data-check-statuses="<?= h(json_encode(array_map(static fn (array $check): string => $check['status_key'], $row['comparisons']), JSON_THROW_ON_ERROR)) ?>"
                                     data-code="<?= h(mb_strtolower((string) $row['hospdrugcode'], 'UTF-8')) ?>"
                                     data-file-name="<?= h(mb_strtolower(trim((string) $row['trade_name'] . ' ' . $row['generic_name'] . ' ' . $row['strength']), 'UTF-8')) ?>"
                                     data-db-name="<?= h(mb_strtolower((string) $row['drugname'], 'UTF-8')) ?>"
@@ -995,7 +1228,7 @@ $assetVersion = (string) max(
                                                 $comparisonRow = $row['comparisons'][$checkKey] ?? null;
                                                 ?>
                                                 <?php if ($check && $comparisonRow): ?>
-                                                    <span class="check-status-item">
+                                                    <span class="check-status-item" data-check-column="<?= h($checkKey) ?>">
                                                         <small><?= h((string) $check['label']) ?></small>
                                                         <span class="status-pill status-<?= h((string) $comparisonRow['status_key']) ?>"><?= h((string) $comparisonRow['status_label']) ?></span>
                                                     </span>
@@ -1011,24 +1244,26 @@ $assetVersion = (string) max(
                                                 data-check-key="<?= h((string) $checkKey) ?>"
                                                 data-check-side="excel"
                                                 data-column-value="<?= h(mb_strtolower((string) $comparisonRow['excel'], 'UTF-8')) ?>">
-                                                <code><?= h((string) $comparisonRow['excel']) ?></code>
+                                                <?= tableCode((string) $comparisonRow['excel'], $checkKey === 'ndc24') ?>
                                                 <span class="status-pill status-<?= h((string) $comparisonRow['status_key']) ?>"><?= h((string) $comparisonRow['status_label']) ?></span>
                                             </td>
                                             <td data-check-column="<?= h((string) $checkKey) ?>"
                                                 data-check-key="<?= h((string) $checkKey) ?>"
                                                 data-check-side="database"
-                                                data-column-value="<?= h(mb_strtolower((string) $comparisonRow['database'], 'UTF-8')) ?>"><code><?= h((string) $comparisonRow['database']) ?></code></td>
+                                                data-column-value="<?= h(mb_strtolower((string) $comparisonRow['database'], 'UTF-8')) ?>"><?= tableCode((string) $comparisonRow['database'], $checkKey === 'ndc24') ?></td>
                                         <?php endif; ?>
                                     <?php endforeach; ?>
                                     <td>
-                                        <strong><?= h((string) $row['trade_name']) ?></strong>
-                                        <span><?= h(trim((string) $row['generic_name'] . ' ' . $row['strength'])) ?></span>
+                                        <?= tableDrugText((string) $row['trade_name'], trim((string) $row['generic_name'] . ' ' . $row['strength'])) ?>
                                     </td>
-                                    <td><?= h((string) $row['drugname']) ?></td>
+                                    <td><?= tableDrugText((string) $row['drugname']) ?></td>
                                     <td><?= h((string) $row['drugflag_label']) ?></td>
                                     <td><?= h((string) $row['drugtype_label']) ?></td>
                                 </tr>
                             <?php endforeach; ?>
+                            <tr class="empty-row" id="noDisplayChecks" hidden>
+                                <td colspan="<?= $tableColumnCount ?>">เลือก TMT, DC24 หรือราคายาอย่างน้อยหนึ่งรายการเพื่อแสดงผล</td>
+                            </tr>
                             <tr class="empty-row filter-empty-row" hidden>
                                 <td colspan="<?= h((string) $tableColumnCount) ?>">
                                     <strong>ไม่พบรายการตามตัวกรอง</strong>
@@ -1038,17 +1273,20 @@ $assetVersion = (string) max(
                         </tbody>
                     </table>
                 </div>
+                </section>
                 <?php endif; ?>
             </section>
+            <?php endif; ?>
         </main>
 
         <div class="settings-modal" id="settingsModal" hidden>
             <div class="modal-backdrop" data-close-settings></div>
             <section class="modal-card" role="dialog" aria-modal="true" aria-labelledby="settingsTitle">
                 <div class="modal-header">
+                    <svg class="ui-icon" aria-hidden="true"><use href="#icon-db"/></svg>
                     <div>
                         <h2 id="settingsTitle">ตั้งค่าฐานข้อมูล</h2>
-                        <p>แก้ไขค่าการเชื่อมต่อ jhcisdb ได้จาก popup นี้</p>
+                        <p>การเชื่อมต่อ JHCIS</p>
                     </div>
                     <button class="icon-button" type="button" data-close-settings title="ปิด" aria-label="ปิด">×</button>
                 </div>
@@ -1060,28 +1298,41 @@ $assetVersion = (string) max(
                         <input name="host" value="<?= h((string) $config['host']) ?>" autocomplete="off">
                     </label>
                     <label>
+                        <span>Port</span>
+                        <input name="port" type="number" min="1" max="65535" value="<?= h((string) $config['port']) ?>">
+                    </label>
+                    <label>
                         <span>Database</span>
                         <input name="database" value="<?= h((string) $config['database']) ?>" autocomplete="off">
                     </label>
                     <label>
-                        <span>User</span>
+                        <span>PCUCODE ที่คาดไว้</span>
+                        <input name="expected_pcucode" type="text" inputmode="numeric" pattern="[0-9]{5}" maxlength="5"
+                            value="<?= h((string) $config['expected_pcucode']) ?>" autocomplete="off">
+                    </label>
+                    <label>
+                        <span>Username</span>
                         <input name="username" value="<?= h((string) $config['username']) ?>" autocomplete="off">
                     </label>
                     <label>
-                        <span>Password</span>
-                        <input name="password" type="password" value="<?= h((string) $config['password']) ?>">
-                    </label>
-                    <label>
-                        <span>Port</span>
-                        <input name="port" type="number" min="1" max="65535" value="<?= h((string) $config['port']) ?>">
+                        <span>Password (เว้นว่างเพื่อใช้ค่าเดิม)</span>
+                        <input name="password" type="password" autocomplete="new-password">
                     </label>
                     <div class="button-row">
-                        <button class="secondary-button" type="submit">บันทึก</button>
-                        <button class="ghost-button" name="action" value="test_connection" type="submit">ทดสอบ</button>
+                        <button class="primary-button" type="submit">บันทึก</button>
+                        <button class="ghost-button" name="action" value="test_connection" type="submit">ทดสอบการเชื่อมต่อ</button>
                     </div>
                 </form>
             </section>
         </div>
+    </div>
+    <div id="cellDetailPopup" class="cell-popup" popover="manual" role="dialog" aria-label="รายละเอียดข้อมูล" hidden>
+        <div class="cell-popup-actions">
+            <button type="button" class="ghost-button small-button" id="cellDetailCopy"><svg class="ui-icon" aria-hidden="true" viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 5V4H4v12h1"/></svg>คัดลอก</button>
+            <button type="button" class="ghost-button small-button" id="cellDetailClose" aria-label="ปิดรายละเอียด">×</button>
+        </div>
+        <div class="cell-popup-value" id="cellDetailValue"></div>
+        <span class="cell-popup-status" id="cellDetailStatus" role="status"></span>
     </div>
     <script src="assets/app.js?v=<?= h($assetVersion) ?>"></script>
 </body>

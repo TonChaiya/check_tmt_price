@@ -1,0 +1,10 @@
+Options -Indexes
+DirectoryIndex index.php
+<IfModule mod_rewrite.c>
+    RewriteEngine On
+    RewriteRule ^(?:index\.php|assets/(?:app\.css|app\.js|scope\.js))?$ - [END]
+    RewriteRule ^ - [F,END]
+</IfModule>
+<IfModule !mod_rewrite.c>
+    Require all denied
+</IfModule>
